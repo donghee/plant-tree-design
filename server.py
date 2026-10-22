@@ -30,6 +30,7 @@ plant-tree-design 로컬 서버 (표준 라이브러리만 사용).
  - 읽기 정책: GET /api/tree 와 /api/role 은 token 없이 공개.  GET /api/prints* (출력 기록 PNG / JSON: 참여자 문장과 이름)는 admin 전용 (viewer 401, participant 403).
      프로젝트 폴더를 정적 serving 하지만 data/ (SQLite) · exports/ · backups/ · .git/ 은 정적으로 내보내지 않는다 (404) — 읽으려면 위 API 를 거쳐야 한다.
  - GET /api/seed-descriptions : 식물(SEED) drawer 설명 { ok, descriptions: { seedId: text } } (누구나 읽기).  PUT /api/seed-descriptions/<seedId> { description } : admin 전용 (식물 하나만 덮어쓴다). SQLite 테이블 seed_descriptions — TREE 와 별개.
+ - GET /api/solar : 태양광 서버 상태 프록시 (누구나 읽기, read-only). SOLAR_STATUS_URL 의 JSON 을 서버가 대신 가져와 30초 캐시한다 (브라우저 직접 호출은 CORS 로 막힘). 실패 시 502 { ok:false }.
  - GET /api/role : (읽기 전용) 현재 요청의 역할 { ok, role: "viewer"|"participant"|"admin"|"open", authRequired }. 틀린 token 이면 401. client 가 '권한 없음' 과 '서버 장애' 를 구분하는 데 쓴다.
  - 쓰기 endpoint 가 있으므로 기본으로 127.0.0.1 에만 bind 한다.
  - 쓰기 요청(PUT/POST)은 Host header 의 hostname 이 허용 목록에 있어야 한다 (DNS rebinding 방지). 기본 허용: localhost / 127.0.0.1 / ::1.
@@ -49,6 +50,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from urllib.parse import unquote
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -221,6 +223,23 @@ MAX_SENTENCE_LEN, MAX_NAME_LEN = 2000, 200
 MAX_PARTICIPANT_SENTENCE_LEN = 120   # participant 가 새로 쓰는 문장만 (admin 은 MAX_SENTENCE_LEN). 글자 수 = Unicode code point
 REASON_TEXT_TOO_LONG = "sentence text too long"
 REASON_CONTENT_REJECTED = "content-rejected"   # participant 새 문장 / displayName 이 내용 필터에 걸림 (422). admin 에는 적용하지 않는다
+
+
+SOLAR_STATUS_URL = "https://wiki.0makes0.com/server"
+_solar_cache = {"at": 0.0, "data": None}
+
+
+def fetch_solar_status(ttl=30):
+    """태양광 서버 상태 JSON (ttl 초 캐시). 가져오기 실패 시 예외를 그대로 올린다."""
+    now = time.time()
+    if _solar_cache["data"] is not None and now - _solar_cache["at"] < ttl:
+        return _solar_cache["data"]
+    with urllib.request.urlopen(SOLAR_STATUS_URL, timeout=5) as r:
+        data = json.loads(r.read(65536).decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("unexpected solar status payload")
+    _solar_cache.update(at=now, data=data)
+    return data
 
 
 class Auth:
@@ -487,8 +506,11 @@ def host_name(header):
 
 def normalize_allowed_hosts(extra):
     """--allowed-host 값 목록 → 허용 hostname 집합 (기본 local 항목 + 지정한 항목; port 가 붙어 있으면 떼어 낸다)."""
-    hosts = set(LOCAL_HOSTS)
+    hosts: set[str] = set(LOCAL_HOSTS)
     for v in extra or []:
+        if v.strip() == "*":
+            hosts.add("*")
+            continue
         n = host_name(v) or v.strip().lower().strip("[]")
         if n:
             hosts.add(n)
@@ -619,6 +641,11 @@ def make_handler(exports_dir, db_path=DEFAULT_DB, backups_dir=DEFAULT_BACKUPS, a
     print_fn = print_fn or print_file
     auth = auth or Auth()
     allowed = set(allowed_hosts) if allowed_hosts is not None else set(LOCAL_HOSTS)
+    if "*" in allowed:     # --allowed-host '*' : 모든 Host 허용 (DNS rebinding 방지 해제 — 인증 token 은 그대로 적용)
+        class AnyHost(set):
+            def __contains__(self, item):
+                return True
+        allowed = AnyHost(allowed)
     class Handler(SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=ROOT, **kwargs)
@@ -679,6 +706,11 @@ def make_handler(exports_dir, db_path=DEFAULT_DB, backups_dir=DEFAULT_BACKUPS, a
                 if auth.enabled and self.headers.get("Authorization") and role is None:
                     return self._unauthorized()
                 return self._json(HTTPStatus.OK, {"ok": True, "role": role or "viewer", "authRequired": auth.enabled})
+            if path == "/api/solar":
+                try:
+                    return self._json(HTTPStatus.OK, {"ok": True, "status": fetch_solar_status()})
+                except (OSError, ValueError) as e:
+                    return self._json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": "solar status unavailable: %s" % e})
             if path == "/api/seed-descriptions":      # 읽기는 누구나 (viewer / participant / admin 모두 같은 설명)
                 try:
                     return self._json(HTTPStatus.OK, {"ok": True, "descriptions": get_descriptions(db_path)})
