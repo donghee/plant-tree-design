@@ -505,16 +505,52 @@
     return { blob, layout };
   }
   /** TREE 저장 성공 뒤에만 호출: archive(PNG+JSON) 저장 → 서버가 같은 PNG 를 프린터로 출력. 어느 단계가 실패해도 TREE / archive 는 그대로, 재시도하지 않는다. */
+  /** 이 브라우저의 인쇄 창으로 PNG 를 출력한다. 이 문서 안에 인쇄 전용 영역을 잠깐 만들고(화면에는 숨김, 인쇄 때는 이것만 보임),
+   *  @page 크기를 "80mm x PNG 비율 높이" 로 지정해 글자 길이에 따라 용지 세로 길이가 달라지게 한다. 인쇄 창이 닫히면 영역을 지운다 */
+  function printBlobInBrowser(blob) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(blob), w = CFG.PRINT.PAPER_WIDTH_MM, img = new Image();
+      const root = document.createElement('div'), st = document.createElement('style');
+      root.id = 'browser-print-root'; root.appendChild(img);
+      let done = false;
+      const cleanup = () => { if (done) return; done = true; window.removeEventListener('afterprint', cleanup); root.remove(); st.remove(); URL.revokeObjectURL(url); };
+      img.onerror = () => { cleanup(); reject(new Error('print image failed to load')); };
+      img.onload = () => {
+        try {
+          const h = Math.round(w * img.naturalHeight / img.naturalWidth * 100) / 100;
+          st.textContent = '#browser-print-root{display:none}'
+            + '@page{size:' + w + 'mm ' + h + 'mm;margin:0}'
+            + '@media print{html,body{height:auto!important;min-height:0!important;overflow:visible!important;margin:0!important;padding:0!important;display:block!important;background:#fff!important}'
+            + 'body>*:not(#browser-print-root){display:none!important}'
+            + '#browser-print-root{display:block!important;width:' + w + 'mm;height:' + h + 'mm;overflow:hidden;break-inside:avoid}'
+            + '#browser-print-root img{display:block;width:' + w + 'mm;height:' + h + 'mm}}';
+          window.addEventListener('afterprint', cleanup);
+          window.print();   // 일부 브라우저는 인쇄 창이 닫힐 때까지 여기서 멈춘다
+          resolve();
+          setTimeout(cleanup, 60000);   // afterprint 가 오지 않는 브라우저 대비
+        } catch (e) { cleanup(); reject(e); }
+      };
+      document.head.appendChild(st); document.body.appendChild(root);
+      img.src = url;
+    });
+  }
   async function archiveAndPrint(comp) {
+    let printed = false, err = null, printBlob = null, blob = null;
     try {
-      const { blob } = await renderPrintPng(comp.printData, CFG.ARCHIVE_IMAGE_WIDTH_PX);
+      blob = (await renderPrintPng(comp.printData, CFG.ARCHIVE_IMAGE_WIDTH_PX)).blob;
       const rasterW = CFG.PRINTER_IMAGE_WIDTH_PX;   // null = archive PNG 를 그대로 출력
-      const printBlob = rasterW && rasterW !== CFG.ARCHIVE_IMAGE_WIDTH_PX ? (await renderPrintPng(comp.printData, rasterW)).blob : null;
+      printBlob = rasterW && rasterW !== CFG.ARCHIVE_IMAGE_WIDTH_PX ? (await renderPrintPng(comp.printData, rasterW)).blob : null;
       const r = await Print.savePrintArchive({ fetchImpl: (u, o) => fetch(u, Auth.withAuth(o, authRole)), pngBase64: await blobToBase64(blob), metadata: Object.assign({}, comp.record, { createdAt: new Date().toISOString() }),
         print: true, printPngBase64: printBlob ? await blobToBase64(printBlob) : undefined });
       if (!r.ok) throw new Error(r.error);
       if (r.print && r.print.status === 'failed') throw new Error('print failed: ' + r.print.error);
-    } catch (e) { console.warn('[print]', e && e.message ? e.message : e); notice.show(CFG.UI_TEXT.PRINT_FAILED); }   // 서버가 꺼져 있는 등 (disabled 는 조용히 넘어간다)
+      printed = !!(r.print && r.print.status === 'printed');   // 서버 프린터로 이미 출력됨 (disabled 는 조용히 넘어간다)
+    } catch (e) { err = e; console.warn('[print]', e && e.message ? e.message : e); }
+    // 브라우저 인쇄는 archive 저장 / 서버 출력 실패와 무관하게 시도한다 (PNG 만 있으면 된다). 서버가 이미 출력했으면 하지 않는다
+    if (CFG.BROWSER_PRINT && !printed && blob) {
+      try { await printBlobInBrowser(printBlob || blob); err = null; } catch (e) { err = e; console.warn('[print] browser print failed', e && e.message ? e.message : e); }
+    }
+    if (err) notice.show(CFG.UI_TEXT.PRINT_FAILED);
   }
   $('#pv-save').onclick = async () => {
     if (!lastPrint || savingPrint) return;

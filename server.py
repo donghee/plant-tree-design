@@ -9,9 +9,11 @@ plant-tree-design 로컬 서버 (표준 라이브러리만 사용).
      요청 JSON : { "png": "<base64 PNG>", "metadata": { ..., "seedId": "seed-ragweed", ... } }
      응답 JSON : { "ok": true, "base": "2026-10-08_143012_ragweed", "png": "...png", "json": "...json" }
  - 파일명: YYYY-MM-DD_HHmmss_<seed 영문 slug>.png / .json. 같은 이름이 있으면 _2, _3 … 을 붙인다 (덮어쓰지 않는다).
- - 자동 출력(선택): `--printer <CUPS printer name>` 을 주면, POST /api/save-print 에 "print": true 가 있을 때 archive(PNG+JSON) 저장에 성공한 뒤
-     같은 PNG 를 `lp -d <printer> <png>` (subprocess, shell 없음) 로 1장 출력한다. 응답에 "print": { "status": "printed" | "failed" | "disabled", ... } 를 덧붙인다.
-     요청에 "printPng"(base64 PNG)가 있으면 archive 대신 그 raster 를 출력한다 (archive 와 프린터용 raster 분리용). --printer 가 없으면 출력 기능은 꺼져 있다 (archive 만 저장).
+ - 자동 출력(기본 켜짐): POST /api/save-print 에 "print": true 가 있을 때 archive(PNG+JSON) 저장에 성공한 뒤
+     같은 PNG 를 `lp -h <printer-host> [-d <printer>] <png>` (subprocess, shell 없음) 로 1장 출력한다.
+     lp 서버(CUPS) 기본값은 `--printer-host` = DEFAULT_PRINTER_HOST (Tailscale 100.116.183.0, 포트 생략 시 631). 빈 문자열이면 이 컴퓨터의 CUPS 를 쓴다.
+     `--printer <이름>` 을 주면 그 큐로, 안 주면 lp 서버의 기본 프린터로 보낸다. `--no-print` 로 끌 수 있다. 응답에 "print": { "status": "printed" | "failed" | "disabled", ... } 를 덧붙인다.
+     요청에 "printPng"(base64 PNG)가 있으면 archive 대신 그 raster 를 출력한다 (archive 와 프린터용 raster 분리용). --no-print 이면 출력 기능은 꺼져 있다 (archive 만 저장).
      프린터 이름은 runtime 설정이다 (코드 / DB 에 저장하지 않는다). 컴퓨터를 바꾸면 `lpstat -a` 로 이름을 확인해 --printer 값만 바꾼다.
  - GET /api/prints : (관리자용, read-only) exports/prints/ 의 JSON metadata 목록 { "ok": true, "prints": [ {...metadata, "files": {...}}, ... ] } (최신순)
  - GET /api/prints/<name>.png|.json : exports/prints/ 안의 파일 한 개 (파일명 화이트리스트 + 경로 이탈 방지)
@@ -518,6 +520,8 @@ def normalize_allowed_hosts(extra):
 
 
 # ── 프린터 출력 (macOS/CUPS lp) ───────────────────────────────────────────
+DEFAULT_PRINTER_HOST = "100.116.183.0"   # 기본 lp 서버 (CUPS, Tailscale 주소; 포트 생략 시 631). --printer-host 로 바꾼다. 빈 문자열 = 이 컴퓨터의 CUPS
+PRINTER_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}(:[0-9]{1,5})?$")   # lp -h 값. 공백 / '/' / 선행 '-' 불가
 PRINTER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}$")   # CUPS destination 이름. 공백 / '/' / 선행 '-' 불가
 LP_TIMEOUT_S = 30
 
@@ -558,12 +562,14 @@ def lp_page_options(path):
     return ["-o", "PageSize=" + page, "-o", "print-scaling=fill"]
 
 
-def print_file(printer, path, run=subprocess.run):
-    """`lp -d <printer> -o PageSize=Custom.80x<높이>mm -o print-scaling=fill <path>` 를 실행한다 (인자 배열, shell=False). 절대 throw 하지 않는다. 재사용 가능 (예: admin 재출력).
+def print_file(printer, path, run=subprocess.run, host=None):
+    """`lp [-h <host>] [-d <printer>] -o PageSize=Custom.80x<높이>mm -o print-scaling=fill <path>` 를 실행한다 (인자 배열, shell=False). 절대 throw 하지 않는다. 재사용 가능 (예: admin 재출력).
     → { "ok": bool, "returncode": int|None, "stderr": str }  — 실패 시 return code / stderr 는 server log 에도 남긴다."""
-    if not printer or not PRINTER_NAME_RE.match(printer):
+    if printer and not PRINTER_NAME_RE.match(printer):
         return {"ok": False, "returncode": None, "stderr": "invalid printer name"}
-    cmd = ["lp", "-d", printer] + lp_page_options(path) + [path]
+    if host and not PRINTER_HOST_RE.match(host):
+        return {"ok": False, "returncode": None, "stderr": "invalid printer host"}
+    cmd = ["lp"] + (["-h", host] if host else []) + (["-d", printer] if printer else []) + lp_page_options(path) + [path]   # printer "" = lp 서버의 기본 프린터
     try:
         res = run(cmd, shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=LP_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError) as e:
@@ -571,9 +577,9 @@ def print_file(printer, path, run=subprocess.run):
         return {"ok": False, "returncode": None, "stderr": str(e)}
     out = {"ok": res.returncode == 0, "returncode": res.returncode, "stderr": (res.stderr or "").strip()}
     if out["ok"]:
-        log("print ok: printer=%s file=%s %s" % (printer, os.path.basename(path), (res.stdout or "").strip()))
+        log("print ok: host=%s printer=%s file=%s %s" % (host or "local", printer or "(default)", os.path.basename(path), (res.stdout or "").strip()))
     else:
-        log("print failed: printer=%s rc=%s stderr=%s" % (printer, res.returncode, out["stderr"]))
+        log("print failed: printer=%s rc=%s stderr=%s" % (printer or "(default)", res.returncode, out["stderr"]))
     return out
 
 
@@ -637,8 +643,8 @@ def safe_print_path(exports_dir, name):
     return path
 
 
-def make_handler(exports_dir, db_path=DEFAULT_DB, backups_dir=DEFAULT_BACKUPS, allowed_hosts=None, printer=None, print_fn=None, auth=None):
-    print_fn = print_fn or print_file
+def make_handler(exports_dir, db_path=DEFAULT_DB, backups_dir=DEFAULT_BACKUPS, allowed_hosts=None, printer=None, print_fn=None, auth=None, print_host=None):
+    print_fn = print_fn or (lambda pr, pa: print_file(pr, pa, host=print_host))   # printer None = 출력 꺼짐, "" = lp 서버 기본 프린터
     auth = auth or Auth()
     allowed = set(allowed_hosts) if allowed_hosts is not None else set(LOCAL_HOSTS)
     if "*" in allowed:     # --allowed-host '*' : 모든 Host 허용 (DNS rebinding 방지 해제 — 인증 token 은 그대로 적용)
@@ -880,7 +886,7 @@ def make_handler(exports_dir, db_path=DEFAULT_DB, backups_dir=DEFAULT_BACKUPS, a
 
         def _print_archive(self, payload, exports_dir, png_name, json_name):
             """저장된 archive PNG (또는 요청의 printPng raster) 를 프린터로 보낸다. 실패해도 archive / TREE 는 그대로. 재시도하지 않는다."""
-            if not printer:
+            if printer is None:
                 return {"status": "disabled"}
             tmp_path = None
             try:
@@ -928,21 +934,27 @@ def main(argv=None):
     ap.add_argument("--allowed-host", action="append", default=[], metavar="HOST",
                     help="쓰기 요청(PUT/POST)에 추가로 허용할 Host (예: 서버 컴퓨터의 LAN IP 172.30.1.97). 여러 번 지정 가능. 기본은 localhost / 127.0.0.1 만")
     ap.add_argument("--printer", default=None, metavar="NAME",
-                    help="자동 출력에 쓸 CUPS printer 이름 (`lpstat -a` 로 확인). 지정하지 않으면 자동 출력은 꺼져 있다")
+                    help="자동 출력에 쓸 CUPS printer 이름 (`lpstat -h <printer-host> -p` 로 확인). 지정하지 않으면 lp 서버의 기본 프린터를 쓴다")
+    ap.add_argument("--printer-host", default=DEFAULT_PRINTER_HOST, metavar="HOST[:PORT]",
+                    help="lp 서버(CUPS) 주소 (기본: %s). 빈 문자열이면 이 컴퓨터의 CUPS 를 쓴다" % DEFAULT_PRINTER_HOST)
+    ap.add_argument("--no-print", action="store_true", help="자동 출력을 끈다 (archive 만 저장)")
     ap.add_argument("--db", default=DEFAULT_DB, help="SQLite 파일 (기본: data/plant-tree.db)")
     ap.add_argument("--backups-dir", default=DEFAULT_BACKUPS, help="TREE 백업 폴더 (기본: backups/tree)")
     ap.add_argument("--exports-dir", default=os.path.join(ROOT, "exports", "prints"))
     args = ap.parse_args(argv)
     if args.printer is not None and not PRINTER_NAME_RE.match(args.printer):
         ap.error("--printer: invalid printer name %r" % args.printer)
+    if args.printer_host and not PRINTER_HOST_RE.match(args.printer_host):
+        ap.error("--printer-host: invalid host %r" % args.printer_host)
+    printer = None if args.no_print else (args.printer or "")
     try:
         auth = make_auth(args.participant_token, args.admin_token)
     except ValueError as e:
         ap.error(str(e))
     db_path = os.path.abspath(args.db)
     init_db(db_path)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(os.path.abspath(args.exports_dir), db_path, os.path.abspath(args.backups_dir), normalize_allowed_hosts(args.allowed_host), args.printer, auth=auth))
-    print("serving %s on http://localhost:%d/  (prints → %s, db → %s, auto-print → %s)" % (ROOT, args.port, os.path.abspath(args.exports_dir), db_path, args.printer or "off"), flush=True)
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(os.path.abspath(args.exports_dir), db_path, os.path.abspath(args.backups_dir), normalize_allowed_hosts(args.allowed_host), printer, auth=auth, print_host=args.printer_host))
+    print("serving %s on http://localhost:%d/  (prints → %s, db → %s, auto-print → %s)" % (ROOT, args.port, os.path.abspath(args.exports_dir), db_path, "off" if printer is None else "%s → %s" % (args.printer_host or "local", args.printer or "(default printer)")), flush=True)
     if auth.enabled:
         print("auth: ON (tokens configured: %s) — viewer 는 GET 만, 쓰기는 Authorization: Bearer <token> 필요" % ", ".join(auth.configured()), flush=True)
     else:

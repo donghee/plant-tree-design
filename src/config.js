@@ -150,6 +150,7 @@
       FOOTER_WEIGHT: 500,
       FOOTER_LINE_HEIGHT: 1.2,             // 한 줄이라 줄 높이의 남는 여백이 bottom gap 에 섞이지 않게 작게
     },
+    BROWSER_PRINT: false,   // false = 서버의 lp 서버(server.py --printer-host)로만 출력한다. true = 서버가 출력하지 못했을 때(또는 꺼져 있을 때) 이 브라우저의 인쇄 창(window.print)으로 출력한다. 서버가 이미 출력했으면(status 'printed') 중복 출력하지 않는다
     PRINTER_IMAGE_WIDTH_PX: null,   // null = 프린터에도 archive PNG 를 그대로 보낸다. 숫자(px)를 주면 그 폭으로 따로 렌더링한 raster 를 프린터로 보낸다 (archive 는 그대로)
     // ── 씨앗 그림 / 공중 씨앗 (participant 화면). 값은 모두 시작점 — 화면을 보며 조정한다 ──
     SEED_HOVER_SCALE: 1.3,             // 모든 씨앗(가로선 아래 + 공중) hover 시 크기 (색 / opacity 변화 없음). drawer 는 click 으로만 열린다

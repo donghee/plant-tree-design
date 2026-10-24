@@ -17,7 +17,7 @@ function setup() {
 }
 async function withServer(args, rc, fn) {
   const s = setup(), p = port++;
-  const srv = spawn('python3', [path.join(__dirname, '..', 'server.py'), '--port', String(p), '--db', path.join(s.dir, 't.db'), '--exports-dir', path.join(s.dir, 'prints'), '--backups-dir', path.join(s.dir, 'b'), ...args],
+  const srv = spawn('python3', [path.join(__dirname, '..', 'server.py'), '--port', String(p), '--db', path.join(s.dir, 't.db'), '--exports-dir', path.join(s.dir, 'prints'), '--backups-dir', path.join(s.dir, 'b'), '--printer-host', '', ...args],
     { stdio: ['ignore', 'pipe', 'pipe'], env: Object.assign({}, process.env, { PATH: s.bin + ':' + process.env.PATH, FAKE_LP_RC: String(rc) }) });
   let stderr = ''; srv.stderr.on('data', (d) => (stderr += d));
   await new Promise((res, rej) => { srv.stdout.once('data', res); srv.on('exit', () => rej(new Error('exit'))); setTimeout(() => rej(new Error('timeout')), 8000); });
@@ -26,7 +26,7 @@ async function withServer(args, rc, fn) {
 }
 const meta = { seedId: 'seed-ragweed', sentences: [] };
 
-test('--printer 없으면 출력 기능 비활성: archive 만 저장, lp 호출 없음', () => withServer([], 0, async ({ post, s }) => {
+test('--no-print 이면 출력 기능 비활성: archive 만 저장, lp 호출 없음', () => withServer(['--no-print'], 0, async ({ post, s }) => {
   const r = await post({ png: PNG, metadata: meta, print: true });
   assert.strictEqual(r.status, 200); assert.strictEqual(r.body.print.status, 'disabled'); assert.strictEqual(s.log(), '');
 }));
@@ -67,7 +67,7 @@ test('printPng(별도 raster) 가 있으면 archive 대신 그 파일을 출력'
 
 test('shell injection 방지: printer 이름 검증 + subprocess 는 인자 배열 / shell=False', () => {
   const src = read('server.py');
-  assert.ok(/cmd = \["lp", "-d", printer\] \+ lp_page_options\(path\) \+ \[path\]/.test(src) && /shell=False/.test(src) && !/shell=True|os\.system|os\.popen/.test(src));
+  assert.ok(/cmd = \["lp"\] \+ \(\["-h", host\] if host else \[\]\) \+ \(\["-d", printer\] if printer else \[\]\) \+ lp_page_options\(path\) \+ \[path\]/.test(src) && /shell=False/.test(src) && !/shell=True|os\.system|os\.popen/.test(src));
   const bad = ['x; rm -rf /', '$(id)', 'a b', '-oFoo', '../x', 'a|b', ''];
   for (const b of bad) { const r = spawnSync('python3', ['-c', 'import server,sys; sys.exit(0 if server.PRINTER_NAME_RE.match(sys.argv[1]) else 1)', b], { cwd: path.join(__dirname, '..') }); assert.strictEqual(r.status, 1, JSON.stringify(b)); }
   const r = spawnSync('python3', ['server.py', '--printer', 'a;b'], { cwd: path.join(__dirname, '..'), encoding: 'utf8' }); assert.notStrictEqual(r.status, 0); assert.match(r.stderr, /invalid printer name/);
@@ -79,7 +79,7 @@ test('client 순서: TREE saved 일 때만 archiveAndPrint, 출력 버튼 없음
   const app = read('src/app.js'), html = read('index.html');
   assert.ok(/if \(st === 'saved'\) \{ if \(comp\) archiveAndPrint\(comp\)/.test(app));
   assert.ok(!html.includes('id="ed-preview"') && !/>출력[^<]*</.test(html.slice(html.indexOf('<dialog id="editor">'), html.indexOf('</dialog>', html.indexOf('<dialog id="editor">')))));
-  assert.ok(/print: true/.test(app) && !/window\.print\(/.test(app));
+  assert.ok(/print: true/.test(app) && (app.match(/window\.print\(/g) || []).length === 1 && /CFG\.BROWSER_PRINT && !printed/.test(app))   // window.print 는 BROWSER_PRINT 폴백(printBlobInBrowser) 한 곳뿐;
 });
 
 chain.then(() => console.log(`\n${passed} passed`));
@@ -97,6 +97,23 @@ p = mk(945, 2034); server.print_file("nemonic_MIP_001", p, run=lambda cmd, **k: 
 assert calls[0] == ["lp", "-d", "nemonic_MIP_001", "-o", "PageSize=Custom.80x172.2mm", "-o", "print-scaling=fill", p], calls
 p2 = mk(945, 1200); calls.clear(); server.print_file("x", p2, run=lambda cmd, **k: calls.append(cmd) or R())
 assert "PageSize=Custom.80x101.6mm" in calls[0]
+`;
+  const r = spawnSync('python3', ['-c', code], { cwd: path.join(__dirname, '..') }); assert.strictEqual(r.status, 0, r.stderr.toString());
+});
+
+test('기본 lp 서버(100.116.183.0): --printer 없이도 lp -h <host> 로 기본 프린터에 출력, --printer 면 -d 추가, --printer-host 로 변경', () => {
+  const code = `
+import server
+assert server.DEFAULT_PRINTER_HOST == "100.116.183.0"
+calls = []
+class R: returncode = 0; stdout = ""; stderr = ""
+run = lambda cmd, **k: calls.append(cmd) or R()
+server.print_file("", "/x.png", run=run, host=server.DEFAULT_PRINTER_HOST)
+server.print_file("p1", "/x.png", run=run, host="10.0.0.5:631")
+assert calls[0][:3] == ["lp", "-h", "100.116.183.0"] and "-d" not in calls[0], calls
+assert calls[1][:5] == ["lp", "-h", "10.0.0.5:631", "-d", "p1"], calls
+r = server.print_file("p1", "/x.png", run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("called")), host="a;b")
+assert not r["ok"] and "host" in r["stderr"]
 `;
   const r = spawnSync('python3', ['-c', code], { cwd: path.join(__dirname, '..') }); assert.strictEqual(r.status, 0, r.stderr.toString());
 });
